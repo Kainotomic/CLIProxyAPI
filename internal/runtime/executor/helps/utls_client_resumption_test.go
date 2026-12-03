@@ -54,9 +54,7 @@ func newResumptionTestCertificateAt(t *testing.T, now time.Time) gotls.Certifica
 }
 
 // TestClaudeCodeTLSSessionResumptionCompletesHandshake proves the Claude Code
-// inference ClientHello can actually resume: the spec places pre_shared_key
-// after the padding extension, so a malformed ordering or padding interaction
-// would surface here as a handshake failure rather than a silent regression.
+// inference ClientHello can resume with pre_shared_key as its final extension.
 func TestClaudeCodeTLSSessionResumptionCompletesHandshake(t *testing.T) {
 	certificate := newResumptionTestCertificate(t)
 	roots := x509.NewCertPool()
@@ -135,9 +133,10 @@ func TestClaudeCodeTLSSessionResumptionCompletesHandshake(t *testing.T) {
 		t.Fatal("second handshake did not resume, so the session cache is not effective")
 	}
 
-	// The padding extension absorbs the pre_shared_key bytes, so a resumed
-	// ClientHello keeps the same BoringSSL padding boundary as a fresh one.
-	if firstLength != secondLength {
-		t.Fatalf("resumed ClientHello length = %d, want %d to match the fresh handshake", secondLength, firstLength)
+	// The hybrid ClientHello is far past the 512-byte padding boundary, so the
+	// padding extension is absent and pre_shared_key adds its identity and
+	// binder bytes on top of the fresh length.
+	if secondLength <= firstLength || secondLength-firstLength > 400 {
+		t.Fatalf("resumed ClientHello length = %d, want the fresh length %d plus a pre_shared_key extension of at most 400 bytes", secondLength, firstLength)
 	}
 }

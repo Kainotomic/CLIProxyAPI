@@ -178,10 +178,9 @@ const claudeCodeSessionCacheCapacity = 32
 
 // newClaudeCodeTLSConfig builds the uTLS config for one inference-plane dial.
 //
-// OmitEmptyPsk keeps the pre_shared_key extension silent until a session is
-// cached, so an unresumed ClientHello stays byte-identical to the captured
-// native handshake. PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom
-// "resume without the matching extension" panic into a skipped resumption.
+// OmitEmptyPsk omits pre_shared_key from a fresh ClientHello.
+// PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom "resume without
+// the matching extension" panic into a skipped resumption.
 func newClaudeCodeTLSConfig(host string, sessionCache tls.ClientSessionCache) *tls.Config {
 	return newClaudeCodeTLSConfigWithRoots(host, sessionCache, nil)
 }
@@ -196,10 +195,9 @@ func newClaudeCodeTLSConfigWithRoots(host string, sessionCache tls.ClientSession
 	}
 }
 
-// claudeCodeTLSClientHelloSpec reproduces the deterministic Node/OpenSSL
-// ClientHello emitted by Claude Code 2.1.220 on macOS arm64. Keep this spec in
-// sync with a fresh native capture whenever the advertised Claude Code version
-// changes.
+// claudeCodeTLSClientHelloSpec uses the Claude Code 2.1.220 Node/OpenSSL
+// profile on macOS arm64 with X25519MLKEM768 as the preferred key exchange group.
+// Check the profile against a fresh native capture when the advertised version changes.
 func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		CipherSuites: []uint16{
@@ -226,7 +224,7 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 			&tls.SNIExtension{},
 			&tls.ExtendedMasterSecretExtension{},
 			&tls.RenegotiationInfoExtension{Renegotiation: tls.RenegotiateOnceAsClient},
-			&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+			&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}},
 			&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&tls.SessionTicketExtension{},
 			&tls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
@@ -243,7 +241,7 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 				tls.PKCS1WithSHA1,
 			}},
 			&tls.SCTExtension{},
-			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519}}},
+			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519MLKEM768}, {Group: tls.X25519}}},
 			&tls.PSKKeyExchangeModesExtension{Modes: []uint8{tls.PskModeDHE}},
 			&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
 			&tls.UtlsPaddingExtension{GetPaddingLen: tls.BoringPaddingStyle},
