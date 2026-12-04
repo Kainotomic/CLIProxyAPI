@@ -92,11 +92,9 @@ func claudeOAuthSessionCache(proxyURL string) tls.ClientSessionCache {
 
 // newClaudeOAuthTLSConfig builds the uTLS config for one control-plane dial.
 //
-// OmitEmptyPsk keeps the pre_shared_key extension silent until a session is
-// actually cached, so the first ClientHello is byte-identical to the captured
-// native handshake. PreferSkipResumptionOnNilExtension is defense in depth: for
-// HelloCustom specs uTLS panics when it wants to resume but the spec lacks the
-// matching extension, and this degrades that into a skipped resumption.
+// OmitEmptyPsk omits pre_shared_key from a fresh ClientHello.
+// PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom "resume without
+// the matching extension" panic into a skipped resumption.
 func newClaudeOAuthTLSConfig(host string, sessionCache tls.ClientSessionCache) *tls.Config {
 	return &tls.Config{
 		ServerName:                         host,
@@ -106,10 +104,9 @@ func newClaudeOAuthTLSConfig(host string, sessionCache tls.ClientSessionCache) *
 	}
 }
 
-// claudeOAuthTLSClientHelloSpec reproduces the compact Node/OpenSSL profile
-// Claude Code 2.1.220 uses for Axios OAuth control-plane requests. Unlike the
-// inference profile, it advertises no ALPN extension and therefore uses
-// HTTP/1.1 without negotiating a protocol.
+// claudeOAuthTLSClientHelloSpec uses the Claude Code 2.1.220 Node/OpenSSL
+// OAuth profile with X25519MLKEM768 as the preferred key exchange group.
+// It uses HTTP/1.1 without advertising ALPN.
 func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		TLSVersMin:         tls.VersionTLS12,
@@ -138,7 +135,7 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 			&tls.SNIExtension{},
 			&tls.ExtendedMasterSecretExtension{},
 			&tls.RenegotiationInfoExtension{Renegotiation: tls.RenegotiateOnceAsClient},
-			&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+			&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384}},
 			&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&tls.SessionTicketExtension{},
 			&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
@@ -152,7 +149,7 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 				tls.PKCS1WithSHA512,
 				tls.PKCS1WithSHA1,
 			}},
-			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519}}},
+			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519MLKEM768}, {Group: tls.X25519}}},
 			&tls.PSKKeyExchangeModesExtension{Modes: []uint8{tls.PskModeDHE}},
 			&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
 			// pre_shared_key MUST be the final extension (RFC 8446 4.2.11). It
