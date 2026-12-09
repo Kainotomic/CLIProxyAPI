@@ -33,6 +33,7 @@ type RequestInfo struct {
 	Body                []byte                      // Body is the raw request body.
 	RequestID           string                      // RequestID is the unique identifier for the request.
 	Timestamp           time.Time                   // Timestamp is when the request was received.
+	redactImage         bool                        // redactImage limits image routes to safe metadata.
 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
 }
 
@@ -166,6 +167,9 @@ func (w *ResponseWriterWrapper) closeConnectionIfRequestBodyUnconsumed(statusCod
 }
 
 func (w *ResponseWriterWrapper) shouldBufferResponseBody() bool {
+	if w.requestInfo != nil && w.requestInfo.redactImage {
+		return false
+	}
 	status := w.effectiveStatusCode()
 	apiErrors := extractAPIResponseErrors(w.ginContext)
 	if status < http.StatusBadRequest {
@@ -235,7 +239,7 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	w.isStreaming = w.detectStreaming(contentType) || w.streamWriter != nil
 
 	// If streaming, initialize streaming log writer once and refresh uncommitted status updates.
-	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
+	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() && !w.requestInfo.redactImage {
 		if w.streamWriter == nil {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
@@ -411,6 +415,10 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		errDiscard := w.discardStreamingLogWriter()
 		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 		return errDiscard
+	}
+	if w.requestInfo != nil && w.requestInfo.redactImage {
+		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+		return w.logImageRequest(c, finalStatusCode, hasAPIError, forceLog)
 	}
 
 	if w.isStreaming && w.streamWriter != nil {

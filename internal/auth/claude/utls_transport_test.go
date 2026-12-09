@@ -50,15 +50,22 @@ func TestUtlsRoundTripperBoundsTLSHandshake(t *testing.T) {
 	}
 }
 
-func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
+func TestClaudeOAuthTLSClientHelloSpecMatchesHybridSpec(t *testing.T) {
 	t.Parallel()
 
-	const wantJA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,29-23-24,0"
-	const wantJA3MD5 = "203503b7023848ab87b9836c336b8e81"
+	const wantJA3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-156-157-47-53,0-23-65281-10-11-35-13-51-45-43,4588-29-23-24,0"
+	const wantJA3MD5 = "117e3a479f24fc1d38052d156be91f71"
 	wantCipherSuites := []uint16{4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53}
 	wantExtensions := []uint16{0, 23, 65281, 10, 11, 35, 13, 51, 45, 43}
+	wantKeyShares := []tls.KeyShare{{Group: tls.X25519MLKEM768}, {Group: tls.X25519}}
+	wantSignatures := []tls.SignatureScheme{1027, 2052, 1025, 1283, 2053, 1281, 2054, 1537, 513}
+	wantVersions := []uint16{tls.VersionTLS13, tls.VersionTLS12}
 
-	spec := claudeOAuthTLSClientHelloSpec()
+	record := captureClaudeOAuthClientHello(t)
+	spec, errFingerprint := (&tls.Fingerprinter{}).FingerprintClientHello(record)
+	if errFingerprint != nil {
+		t.Fatal(errFingerprint)
+	}
 	if !reflect.DeepEqual(spec.CipherSuites, wantCipherSuites) {
 		t.Fatalf("cipher suites = %v, want %v", spec.CipherSuites, wantCipherSuites)
 	}
@@ -72,6 +79,15 @@ func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
 	if actualJA3 != wantJA3 {
 		t.Fatalf("JA3 = %q, want %q", actualJA3, wantJA3)
 	}
+	if got := spec.Extensions[6].(*tls.SignatureAlgorithmsExtension).SupportedSignatureAlgorithms; !reflect.DeepEqual(got, wantSignatures) {
+		t.Fatalf("signature algorithms = %v, want %v", got, wantSignatures)
+	}
+	if got := spec.Extensions[7].(*tls.KeyShareExtension).KeyShares; !reflect.DeepEqual(got, wantKeyShares) {
+		t.Fatalf("key shares = %v, want %v", got, wantKeyShares)
+	}
+	if got := spec.Extensions[9].(*tls.SupportedVersionsExtension).Versions; !reflect.DeepEqual(got, wantVersions) {
+		t.Fatalf("supported versions = %v, want %v", got, wantVersions)
+	}
 	if strings.Contains(actualJA3, "-16-") {
 		t.Fatal("OAuth JA3 unexpectedly contains ALPN extension 16")
 	}
@@ -80,10 +96,10 @@ func TestClaudeOAuthTLSClientHelloSpecMatchesNative220Capture(t *testing.T) {
 		t.Fatalf("JA3 MD5 = %s, want %s", got, wantJA3MD5)
 	}
 
-	record := captureClaudeOAuthClientHello(t)
-	if got := len(record) - 9; got != 245 {
-		t.Fatalf("ClientHello length = %d, want 245", got)
+	if got := len(record) - 9; got != 1467 {
+		t.Fatalf("ClientHello length = %d, want 1467", got)
 	}
+	t.Logf("OAuth ClientHello length=%d supported_groups=%s key_shares=%d-%d ALPN=absent JA3=%s", len(record)-9, joinClaudeOAuthCurves(curves), wantKeyShares[0].Group, wantKeyShares[1].Group, wantJA3MD5)
 }
 
 func TestClaudeOAuthTLSResumptionIsWireSafe(t *testing.T) {
@@ -106,7 +122,7 @@ func TestClaudeOAuthTLSResumptionIsWireSafe(t *testing.T) {
 		t.Fatal("ClientSessionCache = nil, want a session cache so resumption is possible")
 	}
 	if !cfg.OmitEmptyPsk {
-		t.Fatal("OmitEmptyPsk = false, want true so an unresumed ClientHello stays byte-identical")
+		t.Fatal("OmitEmptyPsk = false, want true to omit pre_shared_key from a fresh ClientHello")
 	}
 	if !cfg.PreferSkipResumptionOnNilExtension {
 		t.Fatal("PreferSkipResumptionOnNilExtension = false, want true to avoid a HelloCustom resumption panic")
@@ -206,10 +222,8 @@ func claudeOAuthExtensionTypes(t *testing.T, extensions []tls.TLSExtension) []ui
 		case *tls.SupportedVersionsExtension:
 			result = append(result, 43)
 		case *tls.UtlsPreSharedKeyExtension:
-			// pre_shared_key contributes zero bytes until a session is cached, so
-			// it never appears in the fresh ClientHello the native capture covers
-			// and must stay out of the JA3 extension list. The record length
-			// assertion in the caller proves the byte neutrality.
+			// pre_shared_key contributes zero bytes until a session is cached,
+			// so it stays out of the fresh ClientHello's extension list.
 			continue
 		default:
 			t.Fatalf("unexpected OAuth TLS extension %T", extension)

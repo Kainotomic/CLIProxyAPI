@@ -59,8 +59,19 @@ type upstreamAttempt struct {
 	trailingNewlines     int
 }
 
-func requestLogCaptureEnabled(cfg *config.Config) bool {
-	return cfg != nil && cfg.RequestLog && !cfg.CommercialMode
+func requestLogCaptureEnabled(ctx context.Context, cfg *config.Config) bool {
+	return cfg != nil && cfg.RequestLog && !cfg.CommercialMode && !isImageRequest(ctx)
+}
+
+func isImageRequest(ctx context.Context) bool {
+	if endpoint := logging.GetEndpoint(ctx); endpoint != "" {
+		if _, path, ok := strings.Cut(endpoint, " "); ok {
+			endpoint = path
+		}
+		return logging.IsImageRequestPath(endpoint)
+	}
+	ginCtx := ginContextFrom(ctx)
+	return ginCtx != nil && logging.IsImageRequest(ginCtx.Request)
 }
 
 // RecordAPIRequest stores the upstream request metadata in Gin context for request logging.
@@ -70,7 +81,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	}
 	// Check the immutable policy and request-scoped capture before accessing the pooled Gin context.
 	if !cfg.RequestLog {
-		if logging.DeferredAPIRequestCaptureDisabled(ctx) {
+		if !deferredResponseCaptureEnabled(ctx, cfg) {
 			return
 		}
 		if capture := logging.DeferredAPICaptureFromContext(ctx); capture != nil {
@@ -85,7 +96,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 		return
 	}
 	ginCtx := ginContextFrom(ctx)
-	if ginCtx == nil {
+	if ginCtx == nil || isImageRequest(ctx) {
 		return
 	}
 
@@ -221,7 +232,7 @@ func deferredResponseCaptureEnabled(ctx context.Context, cfg *config.Config) boo
 	if cfg == nil || cfg.CommercialMode || cfg.RequestLog {
 		return false
 	}
-	return !logging.DeferredAPIRequestCaptureDisabled(ctx)
+	return !logging.DeferredAPIRequestCaptureDisabled(ctx) && !isImageRequest(ctx)
 }
 
 func resolveDeferredAPICapture(ctx context.Context, cfg *config.Config) *logging.DeferredAPICapture {
@@ -292,7 +303,7 @@ func newAPIRequestLogBuilder(index int, info UpstreamRequestLog, timestamp time.
 // RecordAPIResponseMetadata captures upstream response status/header information for the latest attempt.
 func RecordAPIResponseMetadata(ctx context.Context, cfg *config.Config, status int, headers http.Header) {
 	logging.SetResponseHeaders(ctx, headers)
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		recordDeferredResponseMetadata(ctx, cfg, status, headers)
 		return
 	}
@@ -324,7 +335,7 @@ func RecordAPIResponseError(ctx context.Context, cfg *config.Config, err error) 
 	if err == nil {
 		return
 	}
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		recordDeferredResponseError(ctx, cfg, err)
 		return
 	}
@@ -350,7 +361,7 @@ func RecordAPIResponseError(ctx context.Context, cfg *config.Config, err error) 
 
 // AppendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		appendDeferredResponseChunk(ctx, cfg, chunk)
 		return
 	}
@@ -403,7 +414,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 		return
 	}
 	ginCtx := ginContextFrom(ctx)
-	if ginCtx == nil {
+	if ginCtx == nil || isImageRequest(ctx) {
 		return
 	}
 
@@ -432,7 +443,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 // RecordAPIWebsocketHandshake stores the upstream websocket handshake response metadata.
 func RecordAPIWebsocketHandshake(ctx context.Context, cfg *config.Config, status int, headers http.Header) {
 	logging.SetResponseHeaders(ctx, headers)
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		recordDeferredResponseMetadata(ctx, cfg, status, headers)
 		return
 	}
@@ -501,7 +512,7 @@ func WebsocketUpgradeRequestURL(rawURL string) string {
 
 // AppendAPIWebsocketResponse stores an upstream websocket response frame in Gin context.
 func AppendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload []byte) {
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		appendDeferredResponseChunk(ctx, cfg, payload)
 		return
 	}
@@ -536,7 +547,7 @@ func RecordAPIWebsocketError(ctx context.Context, cfg *config.Config, stage stri
 	if err == nil {
 		return
 	}
-	if !requestLogCaptureEnabled(cfg) {
+	if !requestLogCaptureEnabled(ctx, cfg) {
 		stageErr := err
 		if trimmed := strings.TrimSpace(stage); trimmed != "" {
 			stageErr = fmt.Errorf("%s: %w", trimmed, err)
@@ -824,6 +835,14 @@ func formatAuthInfo(info UpstreamRequestLog) string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// SummarizeErrorBodyForRequest keeps echoed image payloads out of application logs.
+func SummarizeErrorBodyForRequest(ctx context.Context, contentType string, body []byte) string {
+	if isImageRequest(ctx) {
+		return "image request failed (upstream details omitted)"
+	}
+	return SummarizeErrorBody(contentType, body)
 }
 
 func SummarizeErrorBody(contentType string, body []byte) string {

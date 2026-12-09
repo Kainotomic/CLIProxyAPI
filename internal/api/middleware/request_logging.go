@@ -64,8 +64,10 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		// Create response writer wrapper
 		wrapper := NewResponseWriterWrapper(c.Writer, logger, requestInfo)
 		wrapper.ginContext = c
-		if !loggerEnabled {
-			wrapper.logOnErrorOnly = true
+		wrapper.logOnErrorOnly = !loggerEnabled
+		if requestInfo.redactImage {
+			c.Request = c.Request.WithContext(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
+		} else if !loggerEnabled {
 			deferredAPICapture := logging.NewDeferredAPICapture()
 			wrapper.deferredAPICapture = deferredAPICapture
 			c.Request = c.Request.WithContext(logging.WithDeferredAPICapture(c.Request.Context(), deferredAPICapture))
@@ -167,7 +169,7 @@ func attachDeferredRequestBodyCapture(req *http.Request, logger logging.RequestL
 		return nil
 	}
 	contentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
+	skipCapture := logging.IsImageRequest(req) || strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
 	factory, _ := logger.(fileBodySourceFactory)
 	capture := &deferredRequestBodyCapture{
 		body:          req.Body,
@@ -357,7 +359,7 @@ func (c *deferredRequestBodyCapture) Cleanup() {
 }
 
 func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, loggerEnabled bool) {
-	if c == nil || !loggerEnabled {
+	if c == nil || !loggerEnabled || logging.IsImageRequest(c.Request) {
 		return
 	}
 	factory, ok := logger.(fileBodySourceFactory)
@@ -405,7 +407,7 @@ func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
 	if !loggerEnabled {
 		return false
 	}
-	return req != nil && req.Body != nil
+	return req != nil && req.Body != nil && !logging.IsImageRequest(req)
 }
 
 // captureRequestInfo extracts relevant information from the incoming HTTP request.
@@ -431,11 +433,17 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 	}
 
 	info := &RequestInfo{
-		URL:       url,
-		Method:    method,
-		Headers:   headers,
-		RequestID: logging.GetGinRequestID(c),
-		Timestamp: time.Now(),
+		URL:         url,
+		Method:      method,
+		Headers:     headers,
+		RequestID:   logging.GetGinRequestID(c),
+		Timestamp:   time.Now(),
+		redactImage: logging.IsImageRequest(c.Request),
+	}
+	if info.redactImage {
+		// Query values and arbitrary headers can also contain prompts or image URLs.
+		info.URL = c.Request.URL.Path
+		info.Headers = nil
 	}
 	if captureBody {
 		if errCapture := captureRequestInfoBody(c, info); errCapture != nil {
@@ -446,7 +454,7 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 }
 
 func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
-	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
+	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil || info.redactImage {
 		return nil
 	}
 	bodyBytes, err := io.ReadAll(c.Request.Body)

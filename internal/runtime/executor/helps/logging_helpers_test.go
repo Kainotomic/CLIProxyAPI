@@ -75,6 +75,59 @@ func TestRecordAPIRequestClonesDeferredBodyWhenRequestLogDisabled(t *testing.T) 
 	}
 }
 
+func TestImageRequestLoggingOmitsBodiesAndEchoedErrors(t *testing.T) {
+	for _, route := range []string{"/v1/images/edits", "/v1/images/generations", "/v1/responses"} {
+		for _, fullLog := range []bool{false, true} {
+			t.Run(route+fmt.Sprint(fullLog), func(t *testing.T) {
+				ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ginCtx.Request = httptest.NewRequest(http.MethodPost, route, nil)
+				ctx := context.WithValue(context.Background(), "gin", ginCtx)
+				cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: fullLog}}
+				secret := []byte(`{"prompt":"private-prompt","image":"data:image/png;base64,secret"}`)
+				RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: secret})
+				RecordAPIResponseMetadata(ctx, cfg, 400, nil)
+				RecordAPIResponseError(ctx, cfg, errors.New(string(secret)))
+				AppendAPIResponseChunk(ctx, cfg, secret)
+				imageRoute := route != "/v1/responses"
+				if imageRoute {
+					for _, key := range []string{logging.DeferredAPIRequestContextKey, logging.DeferredAPIResponseContextKey, deferredAPIRequestBytesKey, apiRequestKey, apiResponseKey, apiAttemptsKey} {
+						if _, exists := ginCtx.Get(key); exists {
+							t.Errorf("image logging retained %s", key)
+						}
+					}
+				} else if fullLog {
+					value, _ := ginCtx.Get(apiRequestKey)
+					if !strings.Contains(string(value.([]byte)), "private-prompt") {
+						t.Fatal("other route lost existing full request logging")
+					}
+				} else if _, exists := ginCtx.Get(logging.DeferredAPIRequestContextKey); !exists {
+					t.Fatal("other route lost deferred request logging")
+				}
+				summary := SummarizeErrorBodyForRequest(ctx, "application/json", secret)
+				if strings.Contains(summary, "private-prompt") == imageRoute {
+					t.Fatalf("unexpected error summary: %s", summary)
+				}
+			})
+		}
+	}
+}
+
+func TestImageRequestLoggingUsesEndpointAfterGinReuse(t *testing.T) {
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	capture := logging.NewDeferredAPICapture()
+	ctx := logging.WithDeferredAPICapture(context.WithValue(context.Background(), "gin", ginCtx), capture)
+	ctx = logging.WithEndpoint(ctx, "POST /v1/images/edits")
+	cfg := &config.Config{}
+	body := []byte(`{"error":{"message":"private-prompt"}}`)
+
+	RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: body})
+	AppendAPIResponseChunk(ctx, cfg, body)
+	if capture.HasRequests() || capture.HasPayload() || strings.Contains(SummarizeErrorBodyForRequest(ctx, "application/json", body), "private-prompt") {
+		t.Fatal("logging captured image details after Gin context reuse")
+	}
+}
+
 func TestRecordAPIRequestDeferredCapturePolicy(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
