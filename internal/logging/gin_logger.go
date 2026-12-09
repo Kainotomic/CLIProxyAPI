@@ -6,6 +6,7 @@ package logging
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime/debug"
 	"strings"
@@ -45,7 +46,7 @@ func GinLogrusLogger() gin.HandlerFunc {
 		raw := util.MaskSensitiveQuery(c.Request.URL.RawQuery)
 		// OAuth state is a callback capability; authorization codes and issued
 		// client IDs must not be included in management access logs either.
-		if strings.HasPrefix(path, "/v8/management/oauth/") {
+		if strings.HasPrefix(path, "/v8/management/oauth/") || IsImageRequest(c.Request) {
 			raw = ""
 		}
 
@@ -90,6 +91,9 @@ func GinLogrusLogger() gin.HandlerFunc {
 		clientIP := c.ClientIP()
 		method := c.Request.Method
 		errorMessage := c.Errors.ByType(gin.ErrorTypePrivate).String()
+		if IsImageRequest(c.Request) && errorMessage != "" {
+			errorMessage = http.StatusText(statusCode)
+		}
 
 		if requestID == "" {
 			requestID = "--------"
@@ -132,10 +136,13 @@ func isAIAPIPath(path string) bool {
 // Returns:
 //   - gin.HandlerFunc: A middleware handler for panic recovery
 func GinLogrusRecovery() gin.HandlerFunc {
-	return gin.CustomRecovery(func(c *gin.Context, recovered interface{}) {
+	recoverPanic := func(c *gin.Context, recovered interface{}) {
 		if err, ok := recovered.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 			// Let net/http handle ErrAbortHandler so the connection is aborted without noisy stack logs.
 			panic(http.ErrAbortHandler)
+		}
+		if IsImageRequest(c.Request) {
+			recovered = "image request panic (details omitted)"
 		}
 
 		log.WithFields(log.Fields{
@@ -145,7 +152,17 @@ func GinLogrusRecovery() gin.HandlerFunc {
 		}).Error("recovered from panic")
 
 		c.AbortWithStatus(http.StatusInternalServerError)
-	})
+	}
+	standardRecovery := gin.CustomRecovery(recoverPanic)
+	// Gin's default recovery also dumps the request headers and raw panic to stderr.
+	imageRecovery := gin.CustomRecoveryWithWriter(io.Discard, recoverPanic)
+	return func(c *gin.Context) {
+		if IsImageRequest(c.Request) {
+			imageRecovery(c)
+			return
+		}
+		standardRecovery(c)
+	}
 }
 
 // SkipGinRequestLogging marks the provided Gin context so that GinLogrusLogger
