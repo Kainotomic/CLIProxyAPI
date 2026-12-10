@@ -1,0 +1,31 @@
+# Based on Kainotomic/.github scripts/jira-adopt-repo.sh output.
+# Public repositories cannot load the private Jira actions.
+name: jira
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  key-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for a Jira key
+        shell: bash
+        env:
+          JIRA_PROJECT: KOPS
+        run: |
+          if jq -e '.pull_request | (.user.type == "Bot") or
+            (.user.login | endswith("[bot]")) or
+            any(.labels[]; .name == "no-jira")' "$GITHUB_EVENT_PATH" >/dev/null; then
+            echo 'Jira key check exempt.'
+            exit 0
+          fi
+          title_and_branch=$(jq -er '.pull_request | .title, .head.ref' "$GITHUB_EVENT_PATH")
+          if grep -Eq "(^|[^A-Za-z0-9])${JIRA_PROJECT}-[0-9]+([^A-Za-z0-9]|$)" <<< "$title_and_branch"; then
+            echo 'Jira key found.'
+            exit 0
+          fi
+          echo "::error::Include a ${JIRA_PROJECT} Jira key in the PR title or branch."
+          exit 1
