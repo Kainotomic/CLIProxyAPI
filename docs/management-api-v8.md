@@ -156,9 +156,12 @@ retain the corresponding business operation's fields.
 | `/oauth/callback` | GET, POST | Submit an OAuth callback. |
 | `/plugins` | GET | List installed plugins. |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
-| `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
+| `/plugins/store` | GET | List the plugin store. Use `?refresh=true` or `?refresh=1` to bypass cached release checks, subject to the minimum refresh interval. |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+> **Kainotomic fork (KGNT-169).** Only the v8 plugin-store listing honors `refresh`.
+> `/v0/management/plugin-store` ignores the parameter and follows normal cache expiry.
 
 ## OAuth
 

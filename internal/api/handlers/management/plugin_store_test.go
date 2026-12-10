@@ -403,13 +403,18 @@ func TestListPluginStoreShowsLatestReleaseVersionAndCaches(t *testing.T) {
 	}
 }
 
-func TestListPluginStoreRefreshQueryBypassesCache(t *testing.T) {
+func TestListPluginStoreRefreshQueryIsV8Only(t *testing.T) {
 	t.Parallel()
 
+	const (
+		legacyPath = "/v0/management/plugin-store"
+		v8Path     = "/v8/management/plugins/store"
+		releaseURL = "https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest"
+	)
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	httpClient := &countingPluginStoreHTTPClient{responses: fakePluginStoreHTTPClient{
 		"https://registry.example/registry.json": registryJSON(t),
-		"https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest": []byte(`{
+		releaseURL: []byte(`{
 			"tag_name": "v0.1.0",
 			"assets": []
 		}`),
@@ -427,48 +432,47 @@ func TestListPluginStoreRefreshQueryBypassesCache(t *testing.T) {
 		pluginReleases:         pluginReleaseCache{nowFunc: func() time.Time { return now }},
 	}
 
-	listWithQuery := func(query string) pluginStoreListResponse {
+	router := gin.New()
+	router.GET(legacyPath, h.ListPluginStore)
+	router.GET(v8Path, func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+	}, h.ListPluginStore)
+	assertListing := func(path, version string, update bool, releaseCalls int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(rec)
-		c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/plugins/store"+query, nil)
-		h.ListPluginStore(c)
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+			t.Fatalf("%s: status = %d, want %d; body=%s", path, rec.Code, http.StatusOK, rec.Body.String())
 		}
 		var body pluginStoreListResponse
 		if errDecode := json.Unmarshal(rec.Body.Bytes(), &body); errDecode != nil {
 			t.Fatalf("Unmarshal() error = %v; body=%s", errDecode, rec.Body.String())
 		}
-		return body
+		if len(body.Plugins) != 1 || body.Plugins[0].ID != "sample-provider" || body.Plugins[0].Version != version || body.Plugins[0].UpdateAvailable != update {
+			t.Fatalf("%s: plugins = %#v, want sample-provider version %s with update_available=%t", path, body.Plugins, version, update)
+		}
+		if calls := httpClient.count(releaseURL); calls != releaseCalls {
+			t.Fatalf("%s: latest release fetched %d times, want %d", path, calls, releaseCalls)
+		}
 	}
 
-	body := listWithQuery("")
-	if body.Plugins[0].Version != "0.1.0" || body.Plugins[0].UpdateAvailable {
-		t.Fatalf("initial plugin = %#v, want 0.1.0 without update", body.Plugins[0])
-	}
+	assertListing(v8Path, "0.1.0", false, 1)
 
 	httpClient.mu.Lock()
-	httpClient.responses["https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest"] = []byte(`{
+	httpClient.responses[releaseURL] = []byte(`{
 		"tag_name": "v0.2.0",
 		"assets": []
 	}`)
 	httpClient.mu.Unlock()
 
 	now = now.Add(pluginReleaseRefreshFloor)
-	body = listWithQuery("?refresh=false")
-	if body.Plugins[0].Version != "0.1.0" || body.Plugins[0].UpdateAvailable {
-		t.Fatalf("refresh=false plugin = %#v, want cached 0.1.0", body.Plugins[0])
-	}
+	assertListing(v8Path+"?refresh=false", "0.1.0", false, 1)
+	assertListing(legacyPath+"?refresh=true", "0.1.0", false, 1)
+	assertListing(legacyPath+"?refresh=1", "0.1.0", false, 1)
+	assertListing(v8Path+"?refresh=true", "0.2.0", true, 2)
 
-	body = listWithQuery("?refresh=true")
-	if body.Plugins[0].Version != "0.2.0" || !body.Plugins[0].UpdateAvailable {
-		t.Fatalf("refresh=true plugin = %#v, want refreshed 0.2.0 with update_available=true", body.Plugins[0])
-	}
-	releaseCalls := httpClient.count("https://api.github.com/repos/author-name/cliproxy-sample-provider-plugin/releases/latest")
-	if releaseCalls != 2 {
-		t.Fatalf("latest release fetched %d times, want 2", releaseCalls)
-	}
+	now = now.Add(pluginReleaseRefreshFloor)
+	assertListing(v8Path+"?refresh=1", "0.2.0", true, 3)
 }
 
 func TestListPluginStoreFallsBackToRegistryVersion(t *testing.T) {
