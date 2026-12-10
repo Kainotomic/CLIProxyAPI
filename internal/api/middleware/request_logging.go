@@ -5,6 +5,7 @@ package middleware
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -64,10 +65,8 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		// Create response writer wrapper
 		wrapper := NewResponseWriterWrapper(c.Writer, logger, requestInfo)
 		wrapper.ginContext = c
-		wrapper.logOnErrorOnly = !loggerEnabled
-		if requestInfo.redactImage {
-			c.Request = c.Request.WithContext(logging.WithDeferredAPIRequestCaptureDisabled(c.Request.Context()))
-		} else if !loggerEnabled {
+		if !loggerEnabled {
+			wrapper.logOnErrorOnly = true
 			deferredAPICapture := logging.NewDeferredAPICapture()
 			wrapper.deferredAPICapture = deferredAPICapture
 			c.Request = c.Request.WithContext(logging.WithDeferredAPICapture(c.Request.Context(), deferredAPICapture))
@@ -169,7 +168,7 @@ func attachDeferredRequestBodyCapture(req *http.Request, logger logging.RequestL
 		return nil
 	}
 	contentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-	skipCapture := logging.IsImageRequest(req) || strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
+	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
 	factory, _ := logger.(fileBodySourceFactory)
 	capture := &deferredRequestBodyCapture{
 		body:          req.Body,
@@ -359,7 +358,7 @@ func (c *deferredRequestBodyCapture) Cleanup() {
 }
 
 func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, loggerEnabled bool) {
-	if c == nil || !loggerEnabled || logging.IsImageRequest(c.Request) {
+	if c == nil || !loggerEnabled {
 		return
 	}
 	factory, ok := logger.(fileBodySourceFactory)
@@ -407,7 +406,7 @@ func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
 	if !loggerEnabled {
 		return false
 	}
-	return req != nil && req.Body != nil && !logging.IsImageRequest(req)
+	return req != nil && req.Body != nil
 }
 
 // captureRequestInfo extracts relevant information from the incoming HTTP request.
@@ -433,17 +432,11 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 	}
 
 	info := &RequestInfo{
-		URL:         url,
-		Method:      method,
-		Headers:     headers,
-		RequestID:   logging.GetGinRequestID(c),
-		Timestamp:   time.Now(),
-		redactImage: logging.IsImageRequest(c.Request),
-	}
-	if info.redactImage {
-		// Query values and arbitrary headers can also contain prompts or image URLs.
-		info.URL = c.Request.URL.Path
-		info.Headers = nil
+		URL:       url,
+		Method:    method,
+		Headers:   headers,
+		RequestID: logging.GetGinRequestID(c),
+		Timestamp: time.Now(),
 	}
 	if captureBody {
 		if errCapture := captureRequestInfoBody(c, info); errCapture != nil {
@@ -454,7 +447,7 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 }
 
 func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
-	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil || info.redactImage {
+	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
 		return nil
 	}
 	bodyBytes, err := io.ReadAll(c.Request.Body)
@@ -500,11 +493,48 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
 				}
 				return append(body, "[DECOMPRESSED REQUEST BODY TRUNCATED]"...)
 			}
+		case "gzip", "x-gzip":
+			decoded, truncated, errDecode := decodeCapturedGzipRequestBodyWithLimit(body, limit)
+			if errDecode != nil {
+				return raw
+			}
+			body = decoded
+			if truncated {
+				if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
+					body = append(body, '\n')
+				}
+				return append(body, "[DECOMPRESSED REQUEST BODY TRUNCATED]"...)
+			}
 		default:
 			return raw
 		}
 	}
 	return body
+}
+
+func decodeCapturedGzipRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {
+	gzReader, errNewReader := gzip.NewReader(bytes.NewReader(raw))
+	if errNewReader != nil {
+		return nil, false, fmt.Errorf("failed to create gzip request decoder: %w", errNewReader)
+	}
+	defer func() {
+		if errClose := gzReader.Close(); errClose != nil {
+			log.Warnf("failed to close gzip request decoder for request log: %v", errClose)
+		}
+	}()
+
+	var reader io.Reader = gzReader
+	if limit > 0 && limit < math.MaxInt64 {
+		reader = io.LimitReader(gzReader, limit+1)
+	}
+	decoded, errRead := io.ReadAll(reader)
+	if errRead != nil {
+		return nil, false, fmt.Errorf("failed to decode gzip request body: %w", errRead)
+	}
+	if int64(len(decoded)) > limit {
+		return decoded[:limit], true, nil
+	}
+	return decoded, false, nil
 }
 
 func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {

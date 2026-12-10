@@ -92,9 +92,11 @@ func claudeOAuthSessionCache(proxyURL string) tls.ClientSessionCache {
 
 // newClaudeOAuthTLSConfig builds the uTLS config for one control-plane dial.
 //
-// OmitEmptyPsk omits pre_shared_key from a fresh ClientHello.
-// PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom "resume without
-// the matching extension" panic into a skipped resumption.
+// OmitEmptyPsk keeps the pre_shared_key extension silent until a session is
+// actually cached, so the first ClientHello is byte-identical to the captured
+// native handshake. PreferSkipResumptionOnNilExtension is defense in depth: for
+// HelloCustom specs uTLS panics when it wants to resume but the spec lacks the
+// matching extension, and this degrades that into a skipped resumption.
 func newClaudeOAuthTLSConfig(host string, sessionCache tls.ClientSessionCache) *tls.Config {
 	return &tls.Config{
 		ServerName:                         host,
@@ -104,9 +106,12 @@ func newClaudeOAuthTLSConfig(host string, sessionCache tls.ClientSessionCache) *
 	}
 }
 
-// claudeOAuthTLSClientHelloSpec uses the Claude Code 2.1.220 Node/OpenSSL
-// OAuth profile with X25519MLKEM768 as the preferred key exchange group.
-// It uses HTTP/1.1 without advertising ALPN.
+// claudeOAuthTLSClientHelloSpec reproduces the compact profile the native
+// Claude Code 2.1.334 build (Bun 1.4.6, BoringSSL) uses for Axios OAuth
+// control-plane requests. Unlike the inference profile, it advertises no ALPN
+// extension and therefore uses HTTP/1.1 without negotiating a protocol. Its
+// cipher order follows Node's default cipher list as applied by Bun's node:tls,
+// and it offers X25519MLKEM768 first like the inference profile.
 func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		TLSVersMin:         tls.VersionTLS12,
@@ -116,10 +121,11 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 			tls.TLS_AES_128_GCM_SHA256,
 			tls.TLS_AES_256_GCM_SHA384,
 			tls.TLS_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
 			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
@@ -147,6 +153,8 @@ func claudeOAuthTLSClientHelloSpec() *tls.ClientHelloSpec {
 				tls.PKCS1WithSHA384,
 				tls.PSSWithSHA512,
 				tls.PKCS1WithSHA512,
+				tls.Ed25519,
+				tls.ECDSAWithP521AndSHA512,
 				tls.PKCS1WithSHA1,
 			}},
 			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519MLKEM768}, {Group: tls.X25519}}},

@@ -75,59 +75,6 @@ func TestRecordAPIRequestClonesDeferredBodyWhenRequestLogDisabled(t *testing.T) 
 	}
 }
 
-func TestImageRequestLoggingOmitsBodiesAndEchoedErrors(t *testing.T) {
-	for _, route := range []string{"/v1/images/edits", "/v1/images/generations", "/v1/responses"} {
-		for _, fullLog := range []bool{false, true} {
-			t.Run(route+fmt.Sprint(fullLog), func(t *testing.T) {
-				ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
-				ginCtx.Request = httptest.NewRequest(http.MethodPost, route, nil)
-				ctx := context.WithValue(context.Background(), "gin", ginCtx)
-				cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: fullLog}}
-				secret := []byte(`{"prompt":"private-prompt","image":"data:image/png;base64,secret"}`)
-				RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: secret})
-				RecordAPIResponseMetadata(ctx, cfg, 400, nil)
-				RecordAPIResponseError(ctx, cfg, errors.New(string(secret)))
-				AppendAPIResponseChunk(ctx, cfg, secret)
-				imageRoute := route != "/v1/responses"
-				if imageRoute {
-					for _, key := range []string{logging.DeferredAPIRequestContextKey, logging.DeferredAPIResponseContextKey, deferredAPIRequestBytesKey, apiRequestKey, apiResponseKey, apiAttemptsKey} {
-						if _, exists := ginCtx.Get(key); exists {
-							t.Errorf("image logging retained %s", key)
-						}
-					}
-				} else if fullLog {
-					value, _ := ginCtx.Get(apiRequestKey)
-					if !strings.Contains(string(value.([]byte)), "private-prompt") {
-						t.Fatal("other route lost existing full request logging")
-					}
-				} else if _, exists := ginCtx.Get(logging.DeferredAPIRequestContextKey); !exists {
-					t.Fatal("other route lost deferred request logging")
-				}
-				summary := SummarizeErrorBodyForRequest(ctx, "application/json", secret)
-				if strings.Contains(summary, "private-prompt") == imageRoute {
-					t.Fatalf("unexpected error summary: %s", summary)
-				}
-			})
-		}
-	}
-}
-
-func TestImageRequestLoggingUsesEndpointAfterGinReuse(t *testing.T) {
-	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	capture := logging.NewDeferredAPICapture()
-	ctx := logging.WithDeferredAPICapture(context.WithValue(context.Background(), "gin", ginCtx), capture)
-	ctx = logging.WithEndpoint(ctx, "POST /v1/images/edits")
-	cfg := &config.Config{}
-	body := []byte(`{"error":{"message":"private-prompt"}}`)
-
-	RecordAPIRequest(ctx, cfg, UpstreamRequestLog{Body: body})
-	AppendAPIResponseChunk(ctx, cfg, body)
-	if capture.HasRequests() || capture.HasPayload() || strings.Contains(SummarizeErrorBodyForRequest(ctx, "application/json", body), "private-prompt") {
-		t.Fatal("logging captured image details after Gin context reuse")
-	}
-}
-
 func TestRecordAPIRequestDeferredCapturePolicy(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -297,8 +244,6 @@ func TestDeferredAPIResponseCapturedAndAlignedAcrossAttempts(t *testing.T) {
 		"Authorization: Bearer supe...oken",
 		"Content-Type: text/event-stream",
 		"event: response.created\ndata: {\"type\":\"response.created\"}",
-		"Error: stream disconnected\n\n=== API RESPONSE 3 ===",
-		"Error: dial tcp timeout",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered deferred response missing %q:\n%s", want, rendered)
@@ -309,9 +254,11 @@ func TestDeferredAPIResponseCapturedAndAlignedAcrossAttempts(t *testing.T) {
 			t.Fatalf("rendered deferred response leaked secret %q:\n%s", secret, rendered)
 		}
 	}
-	attempt3Section := rendered[strings.Index(rendered, "=== API RESPONSE 3 ==="):]
-	if strings.Contains(attempt3Section, "Headers:") {
-		t.Fatalf("dial error without HTTP response should not fabricate Headers section:\n%s", attempt3Section)
+	if strings.Contains(rendered, "=== API RESPONSE 3 ===") {
+		t.Fatalf("dial error without HTTP response should not fabricate a response section:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "Error:") || strings.Contains(rendered, "stream disconnected") || strings.Contains(rendered, "dial tcp timeout") {
+		t.Fatalf("local error polluted upstream response:\n%s", rendered)
 	}
 }
 
@@ -383,8 +330,8 @@ func TestDeferredAPIResponseBoundsLargeErrorsHeadersAndRetries(t *testing.T) {
 	if len(rendered) > maxTotalDeferredAPIResponseBodyBytes+(128<<10) {
 		t.Fatalf("rendered deferred response len = %d, exceeded bounded budget", len(rendered))
 	}
-	if !strings.Contains(rendered, "[API RESPONSE ERROR TRUNCATED:") {
-		t.Fatalf("rendered deferred response missing error truncation marker:\n%.512s", rendered)
+	if strings.Contains(rendered, "Error:") || strings.Contains(rendered, "ERROR TRUNCATED") {
+		t.Fatalf("local errors must not be rendered as upstream responses:\n%.512s", rendered)
 	}
 
 	t.Run("hundred thousand short headers do not allocate unbounded header map", func(t *testing.T) {
@@ -440,7 +387,7 @@ func TestDeferredAPIResponseBoundsLargeErrorsHeadersAndRetries(t *testing.T) {
 func TestDeferredAPIResponseSkippedWhenFullLogCommercialOrDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("full request logging uses regular capture only", func(t *testing.T) {
+	t.Run("full request logging shares only local diagnostics", func(t *testing.T) {
 		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx := context.WithValue(context.Background(), "gin", ginCtx)
 		cfg := &config.Config{SDKConfig: config.SDKConfig{RequestLog: true}}
@@ -449,8 +396,12 @@ func TestDeferredAPIResponseSkippedWhenFullLogCommercialOrDisabled(t *testing.T)
 		AppendAPIResponseChunk(ctx, cfg, []byte(`data: {"type":"response.created"}`))
 		RecordAPIResponseError(ctx, cfg, errors.New("EOF"))
 
-		if _, exists := ginCtx.Get(logging.DeferredAPIResponseContextKey); exists {
-			t.Fatal("full logging must not populate DeferredAPIResponseContextKey")
+		capture := deferredResponseCaptureFrom(ginCtx)
+		if capture.HasRequests() || len(capture.RenderAPIResponse()) != 0 {
+			t.Fatal("full logging must not duplicate upstream data in deferred capture")
+		}
+		if diagnostics := capture.ResponseDiagnostics(); len(diagnostics) != 1 || diagnostics[0].Error.Error() != "EOF" {
+			t.Fatalf("local diagnostics = %v, want EOF", diagnostics)
 		}
 		if _, exists := ginCtx.Get(apiResponseKey); !exists {
 			t.Fatal("expected regular API_RESPONSE capture")
@@ -541,9 +492,11 @@ func TestAPIResponseAttemptsAreSeparated(t *testing.T) {
 			if len(tt.firstResponseBody) > 0 {
 				AppendAPIResponseChunk(ctx, cfg, tt.firstResponseBody)
 			} else {
-				RecordAPIResponseError(ctx, cfg, errors.New("EOF"))
+				RecordAPIResponseMetadata(ctx, cfg, http.StatusOK, nil)
 			}
+			RecordAPIResponseError(ctx, cfg, errors.New("EOF"))
 			RecordAPIRequest(ctx, cfg, UpstreamRequestLog{URL: "https://api.example.com/second", Method: http.MethodPost})
+			RecordAPIResponseMetadata(ctx, cfg, http.StatusBadGateway, nil)
 			RecordAPIResponseError(ctx, cfg, errors.New("retry failed"))
 
 			var response []byte
@@ -561,13 +514,69 @@ func TestAPIResponseAttemptsAreSeparated(t *testing.T) {
 				response, _ = value.([]byte)
 			}
 
-			previousEnd := "Error: EOF"
+			previousEnd := "Headers:\n<none>"
 			if len(tt.firstResponseBody) > 0 {
 				previousEnd = string(tt.firstResponseBody)
 			}
 			wantBoundary := previousEnd + "\n\n=== API RESPONSE 2 ==="
 			if !strings.Contains(string(response), wantBoundary) {
 				t.Fatalf("API response attempts are not separated by one blank line:\n%q\nwant boundary %q", response, wantBoundary)
+			}
+			if strings.Contains(string(response), "Error:") {
+				t.Fatalf("local errors polluted upstream capture: %s", response)
+			}
+		})
+	}
+}
+
+func TestSummarizeErrorBodyRedactsInlineSecrets(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		secrets     []string
+	}{
+		{
+			name:        "json error message",
+			contentType: "application/json",
+			body:        `{"error":{"message":"bad ya29.a0AfB_tok1 and 1//0gRef2 and sk-ant-0123456789abcdef1234 see https://accounts.google.com/appeal?plt=SECRET_PLT_JSON"}}`,
+			secrets:     []string{"ya29.a0AfB_tok1", "1//0gRef2", "sk-ant-0123456789abcdef1234", "SECRET_PLT_JSON"},
+		},
+		{
+			name:        "html title",
+			contentType: "text/html",
+			body:        `<html><head><title>Denied ya29.a0AfB_htmlTok ?plt=HTML_PLT_9</title></head></html>`,
+			secrets:     []string{"ya29.a0AfB_htmlTok", "HTML_PLT_9"},
+		},
+		{
+			name:        "plain text body",
+			contentType: "text/plain",
+			body:        `raw 1//0gPlainRef sk-proj-abcdef0123456789xyz &plt=PLAIN_PLT_7`,
+			secrets:     []string{"1//0gPlainRef", "sk-proj-abcdef0123456789xyz", "PLAIN_PLT_7"},
+		},
+		{
+			name:        "standalone plt value after whitespace",
+			contentType: "text/plain",
+			body:        `appeal denied: plt=PRIVATE_VALUE`,
+			secrets:     []string{"PRIVATE_VALUE"},
+		},
+		{
+			name:        "start-of-string plt value",
+			contentType: "text/plain",
+			body:        `plt=PRIVATE_VALUE`,
+			secrets:     []string{"PRIVATE_VALUE"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SummarizeErrorBody(tc.contentType, []byte(tc.body))
+			for _, secret := range tc.secrets {
+				if strings.Contains(got, secret) {
+					t.Fatalf("SummarizeErrorBody() leaked %q in %q", secret, got)
+				}
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Fatalf("SummarizeErrorBody() = %q, want [REDACTED]", got)
 			}
 		})
 	}

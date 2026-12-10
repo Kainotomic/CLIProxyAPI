@@ -178,9 +178,10 @@ const claudeCodeSessionCacheCapacity = 32
 
 // newClaudeCodeTLSConfig builds the uTLS config for one inference-plane dial.
 //
-// OmitEmptyPsk omits pre_shared_key from a fresh ClientHello.
-// PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom "resume without
-// the matching extension" panic into a skipped resumption.
+// OmitEmptyPsk keeps the pre_shared_key extension silent until a session is
+// cached, so an unresumed ClientHello stays byte-identical to the captured
+// native handshake. PreferSkipResumptionOnNilExtension turns uTLS's HelloCustom
+// "resume without the matching extension" panic into a skipped resumption.
 func newClaudeCodeTLSConfig(host string, sessionCache tls.ClientSessionCache) *tls.Config {
 	return newClaudeCodeTLSConfigWithRoots(host, sessionCache, nil)
 }
@@ -195,9 +196,11 @@ func newClaudeCodeTLSConfigWithRoots(host string, sessionCache tls.ClientSession
 	}
 }
 
-// claudeCodeTLSClientHelloSpec uses the Claude Code 2.1.220 Node/OpenSSL
-// profile on macOS arm64 with X25519MLKEM768 as the preferred key exchange group.
-// Check the profile against a fresh native capture when the advertised version changes.
+// claudeCodeTLSClientHelloSpec reproduces the deterministic ClientHello emitted
+// by the native Claude Code 2.1.334 build (Bun 1.4.6, BoringSSL) on linux x64.
+// It offers the hybrid post-quantum group X25519MLKEM768 first and sends key
+// shares for both X25519MLKEM768 and X25519. Keep this spec in sync with a
+// fresh native capture whenever the advertised Claude Code version changes.
 func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 	return &tls.ClientHelloSpec{
 		CipherSuites: []uint16{
@@ -238,12 +241,16 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 				tls.PKCS1WithSHA384,
 				tls.PSSWithSHA512,
 				tls.PKCS1WithSHA512,
+				tls.Ed25519,
+				tls.ECDSAWithP521AndSHA512,
 				tls.PKCS1WithSHA1,
 			}},
 			&tls.SCTExtension{},
 			&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519MLKEM768}, {Group: tls.X25519}}},
 			&tls.PSKKeyExchangeModesExtension{Modes: []uint8{tls.PskModeDHE}},
 			&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
+			// BoringSSL pads only a ClientHello of 256 to 511 bytes. With the
+			// X25519MLKEM768 key share the hello is larger, so this writes nothing.
 			&tls.UtlsPaddingExtension{GetPaddingLen: tls.BoringPaddingStyle},
 			// pre_shared_key MUST be the final extension (RFC 8446 4.2.11), after
 			// padding. It contributes zero bytes until a cached session exists.
@@ -281,6 +288,9 @@ var claudeCodeMessagesHeaderOrder = []string{
 	"anthropic-dangerous-direct-browser-access",
 	"anthropic-version",
 	"x-app",
+	"x-claude-code-prompt-id",
+	"x-claude-code-request-class",
+	"x-claude-code-sandy-plover",
 	"x-client-request-id",
 	"Connection",
 	"Host",
@@ -475,7 +485,7 @@ func (f *fallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 // NewUtlsHTTPClient creates an HTTP client using provider-specific TLS
-// fingerprints for protected hosts. It uses Claude Code's Node/OpenSSL profile
+// fingerprints for protected hosts. It uses Claude Code's native BoringSSL profile
 // for Anthropic and a Chrome profile for ChatGPT, with a standard-transport
 // fallback for other hosts.
 func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
