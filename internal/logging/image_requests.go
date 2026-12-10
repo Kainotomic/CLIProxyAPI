@@ -10,5 +10,10 @@ func IsImageRequest(req *http.Request) bool {
 	if req == nil || req.URL == nil {
 		return false
 	}
-	return req.URL.Path == "/v1/images/generations" || req.URL.Path == "/v1/images/edits"
+	return IsImageRequestPath(req.URL.Path)
+}
+
+// IsImageRequestPath identifies the request paths that require image log redaction.
+func IsImageRequestPath(path string) bool {
+	return path == "/v1/images/generations" || path == "/v1/images/edits"
 }

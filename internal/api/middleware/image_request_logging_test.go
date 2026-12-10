@@ -123,6 +123,9 @@ func TestImageErrorLogsExcludeAlternatePayloadPaths(t *testing.T) {
 						if _, exists := c.Get(logging.APIRequestSourceContextKey); exists {
 							t.Error("image logging created an upstream request spool")
 						}
+						if _, exists := c.Get(logging.DeferredAPIResponseContextKey); exists {
+							t.Error("image logging created a deferred upstream capture")
+						}
 						if wrapper := c.Writer.(*ResponseWriterWrapper); wrapper.currentCapturedRequestBody() != nil {
 							t.Error("image logging captured the incoming body")
 						}
