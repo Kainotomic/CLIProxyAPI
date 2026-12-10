@@ -119,6 +119,16 @@ type sourcedPlugin struct {
 }
 
 func (h *Handler) ListPluginStore(c *gin.Context) {
+	h.listPluginStore(c, false)
+}
+
+// ListPluginStoreV8 supports forced release checks on the v8 route (fork patch, KGNT-169).
+func (h *Handler) ListPluginStoreV8(c *gin.Context) {
+	refresh := strings.TrimSpace(c.Query("refresh"))
+	h.listPluginStore(c, strings.EqualFold(refresh, "true") || refresh == "1")
+}
+
+func (h *Handler) listPluginStore(c *gin.Context, forceRefresh bool) {
 	pluginsEnabled, pluginsDir, proxyURL, sourceConfigs, storeAuth, configs, host := h.pluginStoreSnapshot()
 	resolvedPluginsDir, errResolvePluginsDir := config.ResolvePluginsDir(pluginsDir)
 	if errResolvePluginsDir != nil {
@@ -158,7 +168,7 @@ func (h *Handler) ListPluginStore(c *gin.Context) {
 		}
 	}
 	client := h.newPluginStoreClient(proxyURL, "", storeAuth)
-	latestVersions := h.latestPluginVersions(c.Request.Context(), client, latestInput, pluginStoreForceRefresh(c))
+	latestVersions := h.latestPluginVersions(c.Request.Context(), client, latestInput, forceRefresh)
 
 	entries := make([]pluginStoreListEntry, 0, len(plugins))
 	for index, item := range plugins {
@@ -218,15 +228,6 @@ func (h *Handler) ListPluginStore(c *gin.Context) {
 		SourceErrors:   sanitizePluginStoreSourceErrors(sourceErrors),
 		Plugins:        entries,
 	})
-}
-
-func pluginStoreForceRefresh(c *gin.Context) bool {
-	// Fork patch (KGNT-169): keep the legacy route on normal cache expiry.
-	if c == nil || !c.GetBool(ConfigV8ContextKey) {
-		return false
-	}
-	refresh := strings.TrimSpace(c.Query("refresh"))
-	return strings.EqualFold(refresh, "true") || refresh == "1"
 }
 
 func (h *Handler) InstallPluginFromStore(c *gin.Context) {

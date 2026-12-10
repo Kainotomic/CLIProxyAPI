@@ -434,9 +434,7 @@ func TestListPluginStoreRefreshQueryIsV8Only(t *testing.T) {
 
 	router := gin.New()
 	router.GET(legacyPath, h.ListPluginStore)
-	router.GET(v8Path, func(c *gin.Context) {
-		c.Set(ConfigV8ContextKey, true)
-	}, h.ListPluginStore)
+	router.GET(v8Path, h.ListPluginStoreV8)
 	assertListing := func(path, version string, update bool, releaseCalls int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
