@@ -1,0 +1,47 @@
+name: kaino-vanilla
+
+on:
+  pull_request:
+    branches: [main, production]
+
+permissions:
+  contents: read
+
+jobs:
+  kaino-vanilla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the PR merge commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare with the newest upstream release in HEAD
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/router-for-me/CLIProxyAPI.git \
+            '+refs/tags/v*:refs/kaino-upstream/tags/v*'
+          tag=$(git for-each-ref --merged=HEAD --sort=-version:refname --count=1 \
+            --format='%(refname)' 'refs/kaino-upstream/tags/v*')
+          if [[ -z "$tag" ]]; then
+            echo 'No upstream release tag is reachable from HEAD.' >&2
+            exit 1
+          fi
+
+          changes=$(mktemp)
+          trap 'rm -f "$changes"' EXIT
+          git diff --no-ext-diff --no-renames --name-only -z "$tag" HEAD -- > "$changes"
+          failed=0
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              .github/workflows/jira.yml|.github/workflows/kaino-vanilla.yml) ;;
+              *)
+                printf 'Unexpected difference from upstream: %q\n' "$path" >&2
+                failed=1
+                ;;
+            esac
+          done < "$changes"
+          if (( failed )); then
+            exit 1
+          fi
+          printf 'Vanilla upstream tree at %s with only allowlisted workflow differences.\n' "${tag##*/}"

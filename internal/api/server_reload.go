@@ -28,11 +28,7 @@ func (s *Server) applyAccessConfig(oldCfg, newCfg *config.Config) bool {
 		return false
 	}
 	if s.tunnelHub != nil {
-		var tunnelKeys []string
-		if newCfg.WebsocketTunnel {
-			tunnelKeys = newCfg.APIKeys
-		}
-		s.tunnelHub.UpdateAllowedAPIKeys(tunnelKeys)
+		s.tunnelHub.UpdateAllowedAPIKeys(newCfg.APIKeys)
 	}
 	if s.accessManager == nil {
 		return false
@@ -294,9 +290,11 @@ func configuredSignatureCacheEnabled(cfg *config.Config) bool {
 func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	newVal := configuredSignatureCacheEnabled(cfg)
 	newStrict := configuredSignatureBypassStrict(cfg)
+	newTTL := cfg.EffectiveThoughtSignatureTTL()
 	if oldCfg == nil {
 		cache.SetSignatureCacheEnabled(newVal)
 		cache.SetSignatureBypassStrictMode(newStrict)
+		cache.SetThoughtSignatureTTL(newTTL)
 		return
 	}
 
@@ -308,6 +306,10 @@ func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	oldStrict := configuredSignatureBypassStrict(oldCfg)
 	if oldStrict != newStrict {
 		cache.SetSignatureBypassStrictMode(newStrict)
+	}
+
+	if oldCfg.EffectiveThoughtSignatureTTL() != newTTL {
+		cache.SetThoughtSignatureTTL(newTTL)
 	}
 }
 

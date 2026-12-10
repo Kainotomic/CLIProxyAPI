@@ -33,7 +33,6 @@ type RequestInfo struct {
 	Body                []byte                      // Body is the raw request body.
 	RequestID           string                      // RequestID is the unique identifier for the request.
 	Timestamp           time.Time                   // Timestamp is when the request was received.
-	redactImage         bool                        // redactImage limits image routes to safe metadata.
 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
 }
 
@@ -167,9 +166,6 @@ func (w *ResponseWriterWrapper) closeConnectionIfRequestBodyUnconsumed(statusCod
 }
 
 func (w *ResponseWriterWrapper) shouldBufferResponseBody() bool {
-	if w.requestInfo != nil && w.requestInfo.redactImage {
-		return false
-	}
 	status := w.effectiveStatusCode()
 	apiErrors := extractAPIResponseErrors(w.ginContext)
 	if status < http.StatusBadRequest {
@@ -239,7 +235,7 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	w.isStreaming = w.detectStreaming(contentType) || w.streamWriter != nil
 
 	// If streaming, initialize streaming log writer once and refresh uncommitted status updates.
-	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() && !w.requestInfo.redactImage {
+	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
 		if w.streamWriter == nil {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
@@ -416,10 +412,15 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 		return errDiscard
 	}
-	if w.requestInfo != nil && w.requestInfo.redactImage {
-		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
-		return w.logImageRequest(c, finalStatusCode, hasAPIError, forceLog)
+
+	// Local diagnostics must not turn a recovered retry or client cancellation into an error response.
+	capture := w.deferredAPICapture
+	if capture == nil {
+		if value, exists := c.Get(logging.DeferredAPIResponseContextKey); exists {
+			capture, _ = value.(*logging.DeferredAPICapture)
+		}
 	}
+	slicesAPIResponseError = append(slicesAPIResponseError, capture.ResponseDiagnostics()...)
 
 	if w.isStreaming && w.streamWriter != nil {
 		if w.chunkChannel != nil {
@@ -504,7 +505,8 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	}
 	apiResponse := w.extractAPIResponse(c)
 	if forceLog {
-		if deferredResponse := w.extractDeferredAPIResponse(c); len(deferredResponse) > 0 {
+		// An upstream attempt without a response must not fall back to a synthesized handler error.
+		if deferredResponse := w.extractDeferredAPIResponse(c); len(deferredResponse) > 0 || len(apiRequest) > 0 {
 			apiResponse = deferredResponse
 		}
 	}
@@ -599,9 +601,23 @@ func (w *ResponseWriterWrapper) closeDeferredAPICapture(c *gin.Context) {
 			closer.Close()
 		}
 	}
+	if value, exists := c.Get(logging.APIResponseSnapshotterContextKey); exists {
+		if closer, ok := value.(interface{ Close() }); ok && closer != nil {
+			closer.Close()
+		}
+	}
 }
 
 func (w *ResponseWriterWrapper) extractAPIResponse(c *gin.Context) []byte {
+	if c != nil {
+		if value, exists := c.Get(logging.APIResponseSnapshotterContextKey); exists {
+			if snapshotter, ok := value.(logging.APIResponseSnapshotter); ok && snapshotter != nil {
+				if data := snapshotter.SnapshotAPIResponse(); len(data) > 0 {
+					return data
+				}
+			}
+		}
+	}
 	apiResponse, isExist := c.Get("API_RESPONSE")
 	if !isExist {
 		return nil
@@ -1003,6 +1019,11 @@ func hasRecordedUpstreamActivity(c *gin.Context) bool {
 	}
 	if value, exists := c.Get(logging.DeferredAPIRequestContextKey); exists {
 		if requests, ok := value.([]logging.DeferredAPIRequest); ok && len(requests) > 0 {
+			return true
+		}
+	}
+	if value, exists := c.Get(logging.APIResponseSnapshotterContextKey); exists {
+		if snapshotter, ok := value.(logging.APIResponseSnapshotter); ok && snapshotter != nil && len(snapshotter.SnapshotAPIResponse()) > 0 {
 			return true
 		}
 	}
